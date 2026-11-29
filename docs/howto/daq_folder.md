@@ -55,7 +55,8 @@ counts are written verbatim, so the files hold the same numbers as
 | `C`, `S` | `(n, frame)` | calcium traces and the spike/activity train that drove them |
 | `shifts` | `(frame, 2)` | `(dy, dx)` brain motion in pixels (positive moves tissue down/right); only with a `BrainMotion` step |
 | `detectable`, `in_focus`, `centers_um`, `amplitude_per_cell` | `(n, ...)` | per-cell attributes |
-| `illumination`, `vignette`, `leakage`, `vasculature_mask`, `neuropil_*`, `bleaching` | | per-effect fields, present when the step is |
+| `illumination`, `vignette`, `leakage`, `vasculature_mask`, `neuropil_*`, `local_neuropil_*`, `bleaching` | | per-effect fields, present when the step is |
+| `observed_halo_*` | `(n,)` | per-cell scatter-wing width and fraction, present with a scatter halo |
 
 `fps` and `pixel_size_um` are stored as scalars. Load the same truth as typed
 objects with:
