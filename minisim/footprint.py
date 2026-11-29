@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
+from scipy.signal import fftconvolve
 
 # The dtype every footprint patch is stored in. Footprints are peak-normalized
 # spatial weights in [0, 1]; float32's ~7 significant digits are ample, and this
@@ -50,6 +51,12 @@ RENDER_DTYPE = np.float32
 # many sigma, so growing a footprint's window by ceil(_GAUSS_TRUNCATE·sigma) before
 # blurring yields a result bit-identical to filtering the whole canvas.
 _GAUSS_TRUNCATE = 4.0
+
+# The exponential scatter wing's kernel exp(-r/λ) is cut at this many decay lengths
+# and renormalized to sum 1: the cut holds (1 + T)·exp(-T) < 0.3 % of the wing's
+# light at T = 8, which the renormalization returns to the kept part, so the
+# footprint integral is exact.
+_EXP_TRUNCATE = 8.0
 
 
 @dataclass(frozen=True)
@@ -189,12 +196,27 @@ def _band_matrix(n_out: int, n_in: int, shift: int, w: np.ndarray) -> np.ndarray
     return np.where(inside, w[np.clip(d + radius, 0, len(w) - 1)], 0.0)
 
 
+def _exp_kernel(length_px: float) -> np.ndarray:
+    """Sum-normalized 2-D ``exp(−r/λ)`` sampled on pixel centres, cut at ``_EXP_TRUNCATE·λ``.
+
+    Square, odd-sized ``(2R+1, 2R+1)`` with ``R = ceil(_EXP_TRUNCATE·λ)``, centred on
+    the middle pixel. For ``λ`` well under a pixel it tends to a unit impulse.
+    """
+    radius = int(np.ceil(_EXP_TRUNCATE * length_px))
+    d = np.arange(-radius, radius + 1, dtype=float)
+    r = np.hypot(d[:, None], d[None, :])
+    k = np.where(r <= _EXP_TRUNCATE * length_px, np.exp(-r / length_px), 0.0)
+    return k / k.sum()
+
+
 def degrade_footprint(
     planted: Footprint,
     sigma_px: float,
     gain: float,
     halo_sigma_px: float = 0.0,
     halo_fraction: float = 0.0,
+    *,
+    halo_length_px: float | None = None,
 ) -> Footprint:
     """Apply the optical PSF blur and the multiplicative light-loss to a footprint.
 
@@ -214,8 +236,16 @@ def degrade_footprint(
     With ``halo_fraction == 0`` (the default) this is the single-Gaussian model,
     bit-identical to before the halo existed.
 
+    Passing ``halo_length_px`` (a decay length λ ≥ 0, px) selects the
+    **exponential** wing instead: ``wing = Gaussian(sigma_px) ⊛ E_λ`` with ``E_λ``
+    the sum-normalized 2-D ``exp(−r/λ)`` (:func:`_exp_kernel`), and
+    ``halo_sigma_px`` is ignored. ``λ = 0`` makes the wing the core itself. The
+    exponential is not separable, so it is applied to the blurred core by FFT
+    convolution; the result is clipped at 0 to drop negative FFT round-off, and
+    round-off leaves values of order 1e-11 of the peak beyond the kernel reach.
+
     Pure and deterministic: there is no RNG, so the observed footprint is a fixed
-    function of ``(planted, sigma_px, gain, halo_sigma_px, halo_fraction)``. That is
+    function of its arguments. That is
     why the pipeline does not *store* observed footprints -- it regenerates them,
     bit-identically, at render time and for ``GroundTruth.A_observed`` (see
     :mod:`minisim.recording`).
@@ -251,6 +281,10 @@ def degrade_footprint(
             patch=blurred.astype(PATCH_DTYPE),
             canvas_shape=(height, width),
         )
+    if halo_length_px is not None:
+        return _exp_wing(
+            planted, sigma_px, core, (oy0, ox0), gain, halo_fraction, halo_length_px
+        )
 
     hpad = int(np.ceil(_GAUSS_TRUNCATE * halo_sigma_px)) + 1
     hy0, hx0 = max(y0 - hpad, 0), max(x0 - hpad, 0)
@@ -265,6 +299,53 @@ def degrade_footprint(
     halo = ky @ planted.patch.astype(float) @ kx.T
     out = halo_fraction * halo
     out[oy0 - uy0 : oy1 - uy0, ox0 - ux0 : ox1 - ux0] += (1.0 - halo_fraction) * core
+    return Footprint(
+        offset=(uy0, ux0),
+        patch=(gain * out).astype(PATCH_DTYPE),
+        canvas_shape=(height, width),
+    )
+
+
+def _exp_wing(
+    planted: Footprint,
+    sigma_px: float,
+    core: np.ndarray,
+    core_offset: tuple[int, int],
+    gain: float,
+    fraction: float,
+    length_px: float,
+) -> Footprint:
+    """``gain · ((1 − f)·core + f·(planted ⊛ G_σ) ⊛ E_λ)``, cropped to the canvas.
+
+    ``core`` is ``planted ⊛ G_σ`` on its canvas-clipped window at ``core_offset``.
+    The wing is convolved from the *unclipped* core (core light blurred past the
+    edge can scatter back in), then cropped, so a cell near the edge gets exactly
+    the full-canvas result; light convolved past the edge is lost, as for the core.
+    """
+    height, width = planted.canvas_shape
+    if length_px <= 0.0:
+        wing, wy0, wx0 = core, core_offset[0], core_offset[1]
+    else:
+        y0, x0 = planted.offset
+        ph, pw = planted.patch.shape
+        pad = int(np.ceil(_GAUSS_TRUNCATE * sigma_px)) + 1
+        window = np.zeros((ph + 2 * pad, pw + 2 * pad), dtype=float)
+        window[pad : pad + ph, pad : pad + pw] = planted.patch
+        full_core = gaussian_filter(window, sigma=sigma_px, mode="constant")
+        kernel = _exp_kernel(length_px)
+        radius = (kernel.shape[0] - 1) // 2
+        wing = np.maximum(fftconvolve(full_core, kernel, mode="full"), 0.0)
+        wy0, wx0 = y0 - pad - radius, x0 - pad - radius
+    # wing[i, j] sits at canvas (wy0 + i, wx0 + j): crop it to the canvas.
+    uy0, ux0 = max(wy0, 0), max(wx0, 0)
+    uy1 = min(wy0 + wing.shape[0], height)
+    ux1 = min(wx0 + wing.shape[1], width)
+    out = fraction * wing[uy0 - wy0 : uy1 - wy0, ux0 - wx0 : ux1 - wx0]
+    oy0, ox0 = core_offset
+    ch, cw = core.shape
+    out[oy0 - uy0 : oy0 - uy0 + ch, ox0 - ux0 : ox0 - ux0 + cw] += (
+        1.0 - fraction
+    ) * core
     return Footprint(
         offset=(uy0, ux0),
         patch=(gain * out).astype(PATCH_DTYPE),

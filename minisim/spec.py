@@ -47,6 +47,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from scipy.special import erfcx
 
 if TYPE_CHECKING:
     from minisim.steps.base import Step
@@ -377,9 +378,19 @@ class Tissue(_Base):
     scatter_halo_blur_per_um: float = Field(
         ge=0,
         default=0.37,
-        description="Extra width of the diffuse wing per µm of depth (µm sigma per µm depth), added "
-        "in quadrature to the core PSF: sigma_halo² = sigma_core² + (rate·z)². Ignored "
-        "while scatter_halo_fraction = 0.",
+        description="Width of the diffuse wing per µm of depth (µm per µm depth). Gaussian "
+        "profile: extra sigma, added in quadrature to the core PSF, sigma_halo² = "
+        "sigma_core² + (rate·z)². Exponential profile: decay length λ = rate·z of the "
+        "exp(−r/λ) kernel the core image is convolved with. Ignored while "
+        "scatter_halo_fraction = 0.",
+    )
+    scatter_halo_profile: Literal["gaussian", "exponential"] = Field(
+        default="gaussian",
+        description="Radial shape of the diffuse wing. 'gaussian' (default): a second, wider "
+        "Gaussian. 'exponential': the core image convolved with a 2-D exp(−r/λ) kernel, "
+        "a cusped wing whose light falls off about linearly near the cell and keeps a "
+        "long tail (the diffusion-like re-collection profile). Ignored while "
+        "scatter_halo_fraction = 0.",
     )
 
     @model_serializer(mode="wrap")
@@ -390,7 +401,11 @@ class Tissue(_Base):
         predates the scatter halo bit-identical.
         """
         data = handler(self)
-        for name in ("scatter_halo_fraction", "scatter_halo_blur_per_um"):
+        for name in (
+            "scatter_halo_fraction",
+            "scatter_halo_blur_per_um",
+            "scatter_halo_profile",
+        ):
             if getattr(self, name) == type(self).model_fields[name].default:
                 data.pop(name, None)
         return data
@@ -440,18 +455,36 @@ class Tissue(_Base):
         return self.scatter_blur_per_um * z_um
 
     def scatter_halo_sigma_um(self, z_um: float) -> float:
-        """Extra Gaussian width of the diffuse scatter wing, µm, at depth ``z_um``.
+        """Extra width of the diffuse scatter wing's kernel, µm, at depth ``z_um``.
 
         Linear in depth, ``scatter_halo_blur_per_um · z``, in the same style as
         :meth:`scatter_sigma_um`. Multiply-scattered photons random-walk on the
         *transport* length (≈ MFP/(1−g), several hundred µm) rather than the
         ballistic MFP that sets the core blur, so they are re-collected from a
         much wider neighbourhood: the wing's rate is several times the core rate.
-        The wing is the sharp image convolved with this extra kernel, so its total
-        width is ``hypot(σ_core, scatter_halo_sigma_um(z))`` (see
-        :meth:`Acquisition.halo_optics`). Zero at the surface.
+        The wing is the core image convolved with this extra kernel: for the
+        ``"gaussian"`` profile it is the kernel's σ, so the wing's total width is
+        ``hypot(σ_core, scatter_halo_sigma_um(z))``; for ``"exponential"`` it is the
+        decay length λ of ``exp(−r/λ)`` (see :meth:`Acquisition.halo_optics`). Zero
+        at the surface.
         """
         return self.scatter_halo_blur_per_um * z_um
+
+
+def _exp_wing_peak_density(sigma_um: float, length_um: float) -> float:
+    """Peak density (per µm²) of ``Gaussian(σ) ⊛ E_λ``, ``E_λ(r) = exp(−r/λ)/(2πλ²)``.
+
+    The point-source peak of the exponential scatter wing, in closed form: with
+    ``a = σ/λ``, ``(1 − a·√(π/2)·erfcx(a/√2)) / (2πλ²)``. Tends to the core
+    Gaussian's ``1/(2πσ²)`` as ``λ → 0`` (returned exactly for ``λ = 0``).
+    Ignores the kernel's truncation (:data:`minisim.footprint._EXP_TRUNCATE`),
+    which moves less than 0.3 % of the wing's light.
+    """
+    if length_um <= 0.0:
+        return 1.0 / (2.0 * math.pi * sigma_um**2)
+    a = sigma_um / length_um
+    core = 1.0 - a * math.sqrt(math.pi / 2.0) * float(erfcx(a / math.sqrt(2.0)))
+    return core / (2.0 * math.pi * length_um**2)
 
 
 class Acquisition(_Base):
@@ -581,12 +614,19 @@ class Acquisition(_Base):
         peak = sigma_0**2 / sigma_total**2
         f = self.tissue.scatter_halo_fraction
         if f > 0.0:
-            # Two-component PSF (1-f)·G(σ_total) + f·G(σ_halo): the point-source peak
-            # is the weighted sum of the two Gaussians' peaks (see class docs).
-            sigma_halo = math.hypot(
-                sigma_total, self.tissue.scatter_halo_sigma_um(z_um)
-            )
-            peak = (1.0 - f) * peak + f * sigma_0**2 / sigma_halo**2
+            # Two-component PSF (1-f)·core + f·wing: the point-source peak is the
+            # weighted sum of the two components' peaks (see halo_optics).
+            width_um = self.tissue.scatter_halo_sigma_um(z_um)
+            if self.tissue.scatter_halo_profile == "exponential":
+                wing_peak = (
+                    2.0
+                    * math.pi
+                    * sigma_0**2
+                    * _exp_wing_peak_density(sigma_total, width_um)
+                )
+            else:
+                wing_peak = sigma_0**2 / math.hypot(sigma_total, width_um) ** 2
+            peak = (1.0 - f) * peak + f * wing_peak
         brightness = (
             peak * self.tissue.attenuation(z_um) * self.optics.collection_efficiency
         )
@@ -594,14 +634,24 @@ class Acquisition(_Base):
         return sigma_px, brightness
 
     def halo_optics(self, z_um: float, focal_um: float) -> tuple[float, float]:
-        """The diffuse wing of the scatter PSF: ``(halo_sigma_px, halo_fraction)``.
+        """The diffuse wing of the scatter PSF: ``(halo_width_px, halo_fraction)``.
 
         The observed footprint is ``gain · planted ⊛ PSF`` with
-        ``PSF = (1−f)·Gaussian(σ_core) + f·Gaussian(σ_halo)``, where ``σ_core`` is
-        the ``sigma_px`` of :meth:`cell_optics`, ``f = Tissue.scatter_halo_fraction``
-        and ``σ_halo = hypot(σ_core, Tissue.scatter_halo_sigma_um(z))`` (the wing is
-        the core image further broadened by diffuse scatter; defocus is inherited
-        from the core, which keeps ``σ_halo ≥ σ_core``).
+        ``PSF = (1−f)·Gaussian(σ_core) + f·wing``, where ``σ_core`` is the
+        ``sigma_px`` of :meth:`cell_optics` and ``f = Tissue.scatter_halo_fraction``.
+        The wing is the core image further broadened by diffuse scatter (defocus is
+        inherited from the core), with a shape set by
+        ``Tissue.scatter_halo_profile``:
+
+        * ``"gaussian"``: ``wing = Gaussian(σ_halo)``,
+          ``σ_halo = hypot(σ_core, Tissue.scatter_halo_sigma_um(z))``, so
+          ``σ_halo ≥ σ_core``; the returned width is ``σ_halo``.
+        * ``"exponential"``: ``wing = Gaussian(σ_core) ⊛ E_λ`` with ``E_λ(r) ∝
+          exp(−r/λ)`` the sum-normalized 2-D exponential, ``λ =
+          Tissue.scatter_halo_sigma_um(z)``; the returned width is ``λ``. Near the
+          cell its light falls off about linearly with radius (a cusp, not a flat
+          top) and it keeps a long tail: ``1 − (1 + R/λ)·exp(−R/λ)`` of a point
+          source's wing light lies within radius ``R``.
 
         **Energy accounting.** The wing is *redistributed from the core*, not added
         on top: both Gaussians are sum-normalized, so the footprint integral stays
@@ -611,13 +661,14 @@ class Acquisition(_Base):
         is the budget of light *collected* by the objective, so the diffuse wing is
         part of that collected light, not an extra gain. The cost is a lower core
         peak by ``(1−f)``, which :meth:`cell_optics` folds into the peak brightness.
-        Returns ``(σ_halo, 0.0)`` when ``f = 0`` (callers then skip the wing).
+        Returns ``(width, 0.0)`` when ``f = 0`` (callers then skip the wing).
         """
         f = self.tissue.scatter_halo_fraction
+        width_um = self.tissue.scatter_halo_sigma_um(z_um)
+        if self.tissue.scatter_halo_profile == "exponential":
+            return width_um / self.pixel_size_um, f
         sigma_core_um = self.cell_optics(z_um, focal_um)[0] * self.pixel_size_um
-        sigma_halo_um = math.hypot(
-            sigma_core_um, self.tissue.scatter_halo_sigma_um(z_um)
-        )
+        sigma_halo_um = math.hypot(sigma_core_um, width_um)
         return sigma_halo_um / self.pixel_size_um, f
 
 
@@ -662,6 +713,7 @@ _PIPELINE_ORDER: tuple[str, ...] = (
     "optics",
     "composite",
     "neuropil",
+    "local_neuropil",
     "vasculature",
     "brain_motion",
     "illumination_profile",
@@ -1033,6 +1085,57 @@ class Neuropil(StepSpec):
         le=1,
         default=0.7,
         description="Fraction of the temporal envelope driven by local population activity vs independent slow drift (0=pure drift, 1=pure population).",
+    )
+
+
+class LocalNeuropil(StepSpec):
+    """Additive neuropil that varies on the scale of a few cells, in space and time.
+
+    :class:`Neuropil` is a handful of smooth fields with shared time courses, so the
+    background under every cell rises and falls together. This step adds the local
+    part: neuropil whose time course differs from one neighbourhood to the next, on
+    ``spatial_sigma_um``. Two legs, summed:
+
+    * **drift**: an independent, positive, mean-1 slow fluctuation (lognormal OU on
+      ``temporal_tau_s``) at each point, spatially correlated so that the
+      time-course correlation of two pixels ``d`` apart is ``exp(−d²/(2σ²))``,
+      ``σ = spatial_sigma_um``; mean level ``amplitude``.
+    * **processes**: each cell's neurites glow with its own emitted calcium (trace
+      × bleaching), with ``process_ratio`` × the cell's collected somatic light
+      spread as a 2-D Gaussian of σ around it (widened in quadrature by the cell's
+      core PSF). This light is co-active with the cell but is **not** part of its
+      footprint (``A_observed`` stays somatic).
+
+    Absent from a spec (the default), nothing changes. Ground truth stores the
+    field compactly as node values (see :attr:`GroundTruth.local_neuropil_nodes`).
+    """
+
+    domain: ClassVar[str] = "tissue"
+    kind: Literal["local_neuropil"] = "local_neuropil"
+    requires: ClassVar[tuple[str, ...]] = ("cell_activity",)
+    spatial_sigma_um: float = Field(
+        gt=0,
+        default=30.0,
+        description="Correlation length σ, µm: the drift leg's pixel time courses "
+        "correlate as exp(−d²/(2σ²)) at distance d, and each cell's process light is a "
+        "Gaussian of this σ.",
+    )
+    amplitude: float = Field(
+        ge=0,
+        default=0.5,
+        description="Mean level of the drift leg, in the units of Neuropil.amplitude "
+        "(cell signal per pixel).",
+    )
+    temporal_tau_s: float = Field(
+        gt=0,
+        default=10.0,
+        description="OU correlation time of the drift leg, s.",
+    )
+    process_ratio: float = Field(
+        ge=0,
+        default=1.0,
+        description="Light from each cell's neurites per unit of its collected somatic "
+        "light (its footprint integral); 0 turns the process leg off.",
     )
 
 
@@ -1645,6 +1748,7 @@ AnyStep = Annotated[
     | CellOptics
     | Composite
     | Neuropil
+    | LocalNeuropil
     | Vasculature
     | Bleaching
     | BrainMotion

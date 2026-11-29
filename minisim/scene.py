@@ -70,6 +70,9 @@ class Cell:
     * ``observed_halo_sigma_px`` / ``observed_halo_fraction`` - the optional
       diffuse scatter wing of the PSF (``(1-f)·G(sigma_px) + f·G(halo_sigma)``),
       set only when ``Tissue.scatter_halo_fraction > 0``; ``None`` otherwise.
+      With ``Tissue.scatter_halo_profile = "exponential"`` the wing is
+      ``G(sigma_px) ⊛ exp(−r/λ)`` and ``observed_halo_length_px`` (λ) is set in
+      place of ``observed_halo_sigma_px``.
     * ``detectable`` is *not* an optics-only property and so is **not** set by
       the optics step: it is a whole-pipeline flag (optical brightness ×
       illumination falloff, judged against the sensor noise floor) assembled in
@@ -90,6 +93,9 @@ class Cell:
     # Tissue.scatter_halo_fraction is 0, i.e. a single-Gaussian PSF.
     observed_halo_sigma_px: float | None = None
     observed_halo_fraction: float | None = None
+    # Decay length of an exponential wing (Tissue.scatter_halo_profile); None for a
+    # Gaussian wing or no wing.
+    observed_halo_length_px: float | None = None
     trace: np.ndarray | None = None
     spikes: np.ndarray | None = None
     amplitude: float | None = None
@@ -117,6 +123,14 @@ class Cell:
             return self.footprint_planted
         halo_sigma = self.observed_halo_sigma_px
         halo_fraction = self.observed_halo_fraction
+        if self.observed_halo_length_px is not None and halo_fraction:
+            return degrade_footprint(
+                self.footprint_planted,
+                self.observed_sigma_px,
+                self.observed_gain,
+                halo_fraction=halo_fraction,
+                halo_length_px=self.observed_halo_length_px,
+            )
         if halo_sigma is None or not halo_fraction:
             return degrade_footprint(
                 self.footprint_planted, self.observed_sigma_px, self.observed_gain
@@ -148,6 +162,10 @@ class GroundTruthBuilder:
     * ``neuropil_temporal`` / ``neuropil_spatial`` - the diffuse-background
       components; ``neuropil_population`` - the (frame,) population driver that
       modulates them (``None`` when no cells were active to drive it).
+    * ``local_neuropil_nodes`` - the ``(frame, gy, gx)`` node values of the
+      ``local_neuropil`` field, at canvas pixel coordinates ``local_neuropil_node_y``
+      / ``local_neuropil_node_x`` (see
+      :func:`minisim.steps.tissue.render_local_neuropil`).
     * ``vasculature_mask`` - the static (height, width) vessel transmission mask
       from ``vasculature`` (``None`` when the step is off / has no layers).
     * ``sensor_defects`` - the realized hot-pixel / PRNU / fixed-pattern maps from
@@ -167,6 +185,9 @@ class GroundTruthBuilder:
     neuropil_temporal: np.ndarray | None = None
     neuropil_spatial: np.ndarray | None = None
     neuropil_population: np.ndarray | None = None
+    local_neuropil_nodes: np.ndarray | None = None
+    local_neuropil_node_y: np.ndarray | None = None
+    local_neuropil_node_x: np.ndarray | None = None
     vasculature_mask: np.ndarray | None = None
     # The realized static sensor defect maps (``sensor_defects`` step), or None.
     sensor_defects: SensorDefectMaps | None = None
