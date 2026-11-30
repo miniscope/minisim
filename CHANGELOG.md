@@ -1,6 +1,29 @@
 <!-- This changelog is managed by commitizen (`cz bump`); entries are generated
 from conventional-commit messages. The first release is v0.1.0. -->
 
+## Unreleased
+
+### Feat
+
+- exponential scatter wing: opt-in `Tissue.scatter_halo_profile="exponential"` (default
+  `"gaussian"`, not serialized) makes the halo `G(σ_core) ⊛ exp(−r/λ)`, `λ =
+  scatter_halo_blur_per_um · z`: a cusped, energy-conserving wing whose light falls off
+  about linearly around a soma instead of the Gaussian wing's flat top. Per-cell
+  `GroundTruth.observed_halo_length_px` (λ) replaces `observed_halo_sigma_px` for this
+  profile; `degrade_footprint(..., halo_length_px=λ)` (keyword-only, new last
+  argument); `optical_brightness` uses the closed-form peak. See the scatter-halo
+  how-to.
+- local neuropil: opt-in `LocalNeuropil` step (`spatial_sigma_um` 30, `amplitude`,
+  `temporal_tau_s`, `process_ratio`), placed after `neuropil`. An independent local
+  drift whose pixel time courses correlate as `exp(−d²/(2σ²))`, plus each cell's own
+  process light (its calcium, `process_ratio` × its somatic light, a Gaussian of σ
+  around it, not part of `A_observed`). Stored compactly as node values
+  (`GroundTruth.local_neuropil_nodes` / `_node_y` / `_node_x`), rendered by
+  `GroundTruth.local_neuropil()`; enters the `matched_filter_snr` noise floor;
+  streaming matches `simulate()`. See the "Add local neuropil" how-to.
+- Specs that use neither are byte-identical to 1.1.0 (spec hash, cache key, movie and
+  ground-truth fields; pinned in `test_default_identity.py`).
+
 ## v1.1.0 (2026-11-12)
 
 ### BREAKING CHANGE (minor bump under the stability contract)

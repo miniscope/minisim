@@ -16,5 +16,6 @@ daq_folder
 realistic_motion
 sensor_defects
 scatter_psf
+local_neuropil
 build_recording
 ```

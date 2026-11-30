@@ -20,7 +20,7 @@ produces the movie, together with the ground truth that generated it:
 
 ```
 place neurons -> cell activity -> bleaching -> optics -> composite -> neuropil
-             -> brain motion -> illumination profile -> vignette -> leakage
+             -> (local neuropil) -> brain motion -> illumination profile -> vignette -> leakage
              -> (sensor defects) -> image sensor
 ```
 
@@ -37,7 +37,9 @@ fields), which makes Minisim useful for:
 
 Beyond the core chain, opt-in realism (all off by default, so existing specs render
 unchanged): a heavy-tailed scatter halo on the optical PSF
-(`Tissue.scatter_halo_fraction`), realistic broadband brain motion with a non-rigid
+(`Tissue.scatter_halo_fraction`, with a Gaussian or exponential wing via
+`Tissue.scatter_halo_profile`), local neuropil that varies between neighbourhoods and
+carries each cell's own process light (`LocalNeuropil`), realistic broadband brain motion with a non-rigid
 deformation field (`BrainMotion(model="miniscope", nonrigid=True)`), and sensor
 defects (hot/stuck pixels, PRNU, row/column fixed-pattern noise: `SensorDefects`).
 Recordings can be written as a Miniscope-DAQ folder (`write_miniscope_daq`, or the

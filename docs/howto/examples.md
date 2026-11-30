@@ -163,6 +163,10 @@ components) and the per-component temporal envelopes with the population driver
 contamination demixing must separate from the real traces.
 :::
 
+Every component's time course is shared across the field, so the haze under every cell
+rises and falls together. Add {py:class}`~minisim.LocalNeuropil` for neuropil that
+varies between neighbourhoods (see {doc}`local_neuropil`).
+
 ## 5. Add vasculature: a static landmark and a confound
 
 `vasculature` grows depth-resolved branching blood vessels and multiplies a dark

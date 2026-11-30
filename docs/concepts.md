@@ -9,7 +9,7 @@ already knows every answer the analysis pipeline is trying to recover.
 
 ```
 place neurons -> cell activity -> bleaching -> optics -> composite -> neuropil
-             -> brain motion -> illumination profile -> vignette -> leakage
+             -> (local neuropil) -> brain motion -> illumination profile -> vignette -> leakage
              -> (sensor defects) -> image sensor
 ```
 
@@ -34,7 +34,9 @@ the result as {py:class}`~minisim.GroundTruth`:
 - the per-pixel optical fields (illumination, vignette),
 - the sensor's static defect maps (hot/stuck pixels, PRNU, row/column offsets)
   when {py:class}`~minisim.SensorDefects` is in the chain,
-- per-cell halo parameters (`observed_halo_*`) when the tissue has a scatter halo.
+- per-cell halo parameters (`observed_halo_*`) when the tissue has a scatter halo,
+- the local neuropil field (`local_neuropil_*`, rendered by
+  {py:meth}`~minisim.GroundTruth.local_neuropil`) when that step is in the chain.
 
 This is what makes the data useful for benchmarking: you are not comparing
 against a human-labeled annotation that might be wrong, you are comparing
@@ -126,9 +128,11 @@ genuinely invalid orderings raise, while unusual-but-legal ones emit a
 The minimal chain to get a movie is place → activity → optics → composite → sensor;
 the remaining steps (neuropil, vasculature, bleaching, brain motion,
 illumination, vignette, leakage) layer on the physical effects that make the
-data realistic. Three further effects are opt-in and absent from a default spec:
-the heavy-tailed {doc}`scatter halo <howto/scatter_psf>` (`Tissue` fields, not a
-step), {doc}`realistic and non-rigid brain motion <howto/realistic_motion>`
+data realistic. Further effects are opt-in and absent from a default spec:
+the heavy-tailed {doc}`scatter halo <howto/scatter_psf>` with a Gaussian or exponential
+wing (`Tissue` fields, not a step), the {doc}`local neuropil <howto/local_neuropil>`
+step (neuropil that varies between neighbourhoods, including each cell's own process
+light), {doc}`realistic and non-rigid brain motion <howto/realistic_motion>`
 (`BrainMotion` options), and the {doc}`sensor defects <howto/sensor_defects>` step
 (placed just before `sensor`). See the {doc}`reference/spec` for every step and its parameters.
 

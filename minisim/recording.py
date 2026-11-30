@@ -107,6 +107,7 @@ _GT_OPTIONAL = (
     "observed_gain",
     "observed_halo_sigma_px",
     "observed_halo_fraction",
+    "observed_halo_length_px",
     "shifts",
     "nonrigid_field",
     "nonrigid_nodes_y",
@@ -118,6 +119,9 @@ _GT_OPTIONAL = (
     "neuropil_temporal",
     "neuropil_spatial",
     "neuropil_population",
+    "local_neuropil_nodes",
+    "local_neuropil_node_y",
+    "local_neuropil_node_x",
     "vasculature_mask",
     "vessel_overlap_fraction",
     "hot_pixel_mask",
@@ -150,7 +154,9 @@ class GroundTruth(BaseModel):
       ``gain · (planted ⊛ Gaussian(sigma_px))`` of the planted one, so it is
       regenerated on demand from the per-unit :attr:`observed_sigma_px` /
       :attr:`observed_gain` scalars (plus :attr:`observed_halo_sigma_px` /
-      :attr:`observed_halo_fraction` when the tissue has a scatter halo). Deep cells' observed footprints are
+      :attr:`observed_halo_fraction`, or :attr:`observed_halo_length_px` in place
+      of the σ for an exponential wing, when the tissue has a scatter halo). Deep
+      cells' observed footprints are
       near-full-canvas, so storing them dominated memory and disk; regenerating is
       bit-identical and far cheaper to keep.
 
@@ -175,6 +181,10 @@ class GroundTruth(BaseModel):
     # None when there is no halo (single-Gaussian PSF); NaN for a cell without optics.
     observed_halo_sigma_px: NDArray[Shape["* unit"], float] | None = None
     observed_halo_fraction: NDArray[Shape["* unit"], float] | None = None
+    # Exponential wing (Tissue.scatter_halo_profile = "exponential"): per-unit decay
+    # length λ in px, so A_observed reproduces (1-f)·G(sigma) + f·G(sigma) ⊛ exp(-r/λ).
+    # Set in place of observed_halo_sigma_px; None for a Gaussian wing or no wing.
+    observed_halo_length_px: NDArray[Shape["* unit"], float] | None = None
 
     C: NDArray[Shape["* unit, * frame"], float]
     S: NDArray[Shape["* unit, * frame"], float]
@@ -211,6 +221,14 @@ class GroundTruth(BaseModel):
         None
     )
     neuropil_population: NDArray[Shape["* frame"], float] | None = None
+    # The local_neuropil field (None when the step is absent), stored as node values
+    # (frame, gy, gx) on an even grid at FOV pixel coordinates local_neuropil_node_y /
+    # local_neuropil_node_x (spanning past the FOV); the node spacing is also the
+    # Gaussian basis σ. Use local_neuropil() for the rendered (frame, H, W) field.
+    # Not part of any footprint.
+    local_neuropil_nodes: NDArray[Shape["* frame, * gy, * gx"], float] | None = None
+    local_neuropil_node_y: NDArray[Shape["* gy"], float] | None = None
+    local_neuropil_node_x: NDArray[Shape["* gx"], float] | None = None
     # The static vessel transmission mask (height, width) in (0, 1] from the
     # vasculature step (cropped to the FOV); None when the step is off / layer-less.
     vasculature_mask: NDArray[Shape["* height, * width"], float] | None = None
@@ -292,16 +310,54 @@ class GroundTruth(BaseModel):
             if np.isnan(sigma):  # a cell without optics params -> sharp footprint
                 observed.append(fp)
             else:
-                halo = ()
+                halo: dict[str, float] = {}
                 if self.observed_halo_fraction is not None:
                     f = float(self.observed_halo_fraction[i])
                     if f > 0.0:  # NaN (no optics) and 0 both mean "no wing"
-                        halo = (float(self.observed_halo_sigma_px[i]), f)
+                        if self.observed_halo_length_px is not None:
+                            halo = {
+                                "halo_fraction": f,
+                                "halo_length_px": float(
+                                    self.observed_halo_length_px[i]
+                                ),
+                            }
+                        else:
+                            halo = {
+                                "halo_sigma_px": float(self.observed_halo_sigma_px[i]),
+                                "halo_fraction": f,
+                            }
                 observed.append(
-                    degrade_footprint(fp, sigma, float(self.observed_gain[i]), *halo)
+                    degrade_footprint(fp, sigma, float(self.observed_gain[i]), **halo)
                 )
         return FootprintStack(tuple(observed), self.planted.canvas_shape).crop(
             top, left, h, w
+        )
+
+    def local_neuropil(
+        self, start: int = 0, stop: int | None = None, *, mean: bool = False
+    ) -> np.ndarray:
+        """The ``local_neuropil`` field on the FOV, ``(frame, H, W)`` float64.
+
+        Frames ``start:stop`` rendered from :attr:`local_neuropil_nodes`, in the
+        brain frame (no motion) and before the multiplicative fields (vessels,
+        illumination, vignette), like :attr:`neuropil_spatial`. With
+        ``mean=True``, a single ``(1, H, W)`` frame: the field's time average over
+        ``start:stop``. Raises ``ValueError`` when the recording has no local
+        neuropil.
+        """
+        if self.local_neuropil_nodes is None:
+            raise ValueError("this recording has no local_neuropil step")
+        # Imported here: minisim.steps imports this module.
+        from minisim.steps.tissue import render_local_neuropil
+
+        nodes = np.asarray(self.local_neuropil_nodes)[start:stop]
+        if mean:
+            nodes = nodes.astype(float).mean(axis=0, keepdims=True)
+        return render_local_neuropil(
+            nodes,
+            np.asarray(self.local_neuropil_node_y),
+            np.asarray(self.local_neuropil_node_x),
+            self.fov_shape,
         )
 
     @property
@@ -369,6 +425,9 @@ class GroundTruth(BaseModel):
             observed_halo_fraction=self.observed_halo_fraction[m]
             if self.observed_halo_fraction is not None
             else None,
+            observed_halo_length_px=self.observed_halo_length_px[m]
+            if self.observed_halo_length_px is not None
+            else None,
             C=self.C[m],
             S=self.S[m],
             centers_um=self.centers_um[m],
@@ -391,6 +450,9 @@ class GroundTruth(BaseModel):
             neuropil_temporal=self.neuropil_temporal,
             neuropil_spatial=self.neuropil_spatial,
             neuropil_population=self.neuropil_population,
+            local_neuropil_nodes=self.local_neuropil_nodes,
+            local_neuropil_node_y=self.local_neuropil_node_y,
+            local_neuropil_node_x=self.local_neuropil_node_x,
             vasculature_mask=self.vasculature_mask,
             focal_depth_um=self.focal_depth_um,
         )
@@ -638,7 +700,7 @@ def finalize(scene: Scene, spec: Spec) -> Recording:
 
     planted_fps, traces, spikes, bleaches = [], [], [], []
     centers, amplitudes, in_focus, has_trace, overlaps = [], [], [], [], []
-    sigmas, gains, halo_sigmas, halo_fractions = [], [], [], []
+    sigmas, gains, halo_sigmas, halo_fractions, halo_lengths = [], [], [], [], []
     for cell in scene.cells:
         if cell.footprint_planted is None:
             continue
@@ -672,6 +734,11 @@ def finalize(scene: Scene, spec: Spec) -> Recording:
             if cell.observed_halo_fraction is not None
             else np.nan
         )
+        halo_lengths.append(
+            cell.observed_halo_length_px
+            if cell.observed_halo_length_px is not None
+            else np.nan
+        )
         traces.append(trace)
         spikes.append(spike)
         bleaches.append(cell.bleach)
@@ -690,6 +757,9 @@ def finalize(scene: Scene, spec: Spec) -> Recording:
     optics_ran = any(not np.isnan(s) for s in sigmas)
     # The halo scalars exist only when some cell carries a wing (halo fraction > 0).
     halo_ran = any(not np.isnan(f) for f in halo_fractions)
+    # Exactly one wing width is kept: the decay length for an exponential wing,
+    # else the Gaussian σ.
+    exp_halo = any(not np.isnan(v) for v in halo_lengths)
     gt = GroundTruth(
         planted=FootprintStack.from_footprints(planted_fps, (canvas_h, canvas_w)),
         fov_offset=(margin_h, margin_w),
@@ -697,7 +767,10 @@ def finalize(scene: Scene, spec: Spec) -> Recording:
         observed_sigma_px=np.array(sigmas, dtype=float) if optics_ran else None,
         observed_gain=np.array(gains, dtype=float) if optics_ran else None,
         observed_halo_sigma_px=(
-            np.array(halo_sigmas, dtype=float) if halo_ran else None
+            np.array(halo_sigmas, dtype=float) if halo_ran and not exp_halo else None
+        ),
+        observed_halo_length_px=(
+            np.array(halo_lengths, dtype=float) if exp_halo else None
         ),
         observed_halo_fraction=(
             np.array(halo_fractions, dtype=float) if halo_ran else None
@@ -734,6 +807,9 @@ def finalize(scene: Scene, spec: Spec) -> Recording:
         neuropil_temporal=scene.truth.neuropil_temporal,
         neuropil_spatial=_crop_components(scene.truth.neuropil_spatial, fov_h, fov_w),
         neuropil_population=scene.truth.neuropil_population,
+        local_neuropil_nodes=scene.truth.local_neuropil_nodes,
+        local_neuropil_node_y=_shift_nodes(scene.truth.local_neuropil_node_y, margin_h),
+        local_neuropil_node_x=_shift_nodes(scene.truth.local_neuropil_node_x, margin_w),
         vasculature_mask=_crop_field(scene.truth.vasculature_mask, fov_h, fov_w),
         focal_depth_um=scene.truth.focal_depth_um,
         **_defect_fields(scene.truth.sensor_defects),
@@ -903,6 +979,11 @@ def _crop_components(stack: np.ndarray | None, h: int, w: int) -> np.ndarray | N
     return None if stack is None else _center_crop_hw(stack, h, w)
 
 
+def _shift_nodes(nodes: np.ndarray | None, margin: int) -> np.ndarray | None:
+    """Canvas pixel coordinates of grid nodes to FOV pixel coordinates (or pass None)."""
+    return None if nodes is None else np.asarray(nodes, dtype=float) - margin
+
+
 def _crop_field(field: np.ndarray | None, h: int, w: int) -> np.ndarray | None:
     """Crop a single ``(H, W)`` field to the centered reference FOV (or pass None)."""
     return None if field is None else _center_crop_hw(field, h, w)
@@ -1053,6 +1134,8 @@ def detection_noise_fields(
                 * np.tensordot(np.broadcast_to(weights, len(spatial)), spatial, 1)
                 / step.n_components
             )
+        elif kind == "local_neuropil" and ground_truth.local_neuropil_nodes is not None:
+            mean += ground_truth.local_neuropil(mean=True)[0]
         elif kind in ("vasculature", "illumination_profile", "vignette"):
             field = {
                 "vasculature": ground_truth.vasculature_mask,

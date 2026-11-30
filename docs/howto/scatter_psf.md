@@ -70,3 +70,47 @@ the preset depth (150 µm, 1.655 µm/px) the radial profile relative to peak is:
 
 A Gaussian wing is monotonic, so it cannot reproduce the dip at 20 px followed by a
 rise to the plateau; that feature is more likely co-activation or segmentation.
+
+## An exponential wing
+
+A Gaussian wing has a flat top: the light near the cell barely falls before the wing's
+shoulder. On real Miniscope V3 data the light that co-varies with a cell falls about
+linearly from its centre out to ~20 µm, with no soma shoulder; even with 97 % of the
+light in a Gaussian wing the soma still stands as a step on it. Set
+`scatter_halo_profile="exponential"` to make the wing the core image convolved with a
+2-D `exp(−r/λ)`, a cusped kernel with a long tail:
+
+```
+PSF = (1 − f) · Gaussian(σ_core) + f · Gaussian(σ_core) ⊛ E_λ,   E_λ(r) ∝ exp(−r/λ)
+λ = scatter_halo_blur_per_um · z
+```
+
+```python
+tissue = Tissue(
+    scatter_halo_fraction=1.0,
+    scatter_halo_blur_per_um=0.078,   # λ ≈ 14 µm at 180 µm depth
+    scatter_halo_profile="exponential",
+)
+```
+
+- `scatter_halo_profile` is `"gaussian"` (default, the two-Gaussian PSF above) or
+  `"exponential"`. Left at its default it is not serialized, so every existing spec
+  hash, cache key and output is unchanged.
+- With `"exponential"`, `scatter_halo_blur_per_um` is the decay length per µm of depth,
+  not a σ; values that fit real data are several times smaller than the Gaussian
+  default (`0.37`). A point source's wing puts `1 − (1 + R/λ)·e^{−R/λ}` of its light
+  within radius `R`.
+- Energy is accounted exactly as for the Gaussian wing: the kernel is cut at 8 λ
+  (which holds < 0.3 % of its light) and renormalized, so the footprint integral stays
+  `gain · Σ planted`; `optical_brightness` uses the closed-form peak of
+  `Gaussian(σ_core) ⊛ E_λ`. At the surface (`z = 0`) the wing is the core.
+- Ground truth stores `GroundTruth.observed_halo_length_px` (λ per cell, px) in place of
+  `observed_halo_sigma_px`, so `A_observed` reproduces the footprint;
+  `degrade_footprint(..., halo_fraction=f, halo_length_px=λ)` renders one footprint.
+  The kernel is not separable and is applied by FFT convolution per cell; streaming
+  matches `simulate()` exactly.
+
+How much of the light around a real cell is its own scattered light, and how much is
+co-active neuropil, cannot be told from the movie alone. The
+{doc}`local neuropil <local_neuropil>` step models the second part, so the two can be
+calibrated together; that page also shows a V3 calibration that uses both.

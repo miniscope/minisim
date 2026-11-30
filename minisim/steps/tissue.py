@@ -42,7 +42,13 @@ from minisim.steps.base import PipelineContext, Step
 if TYPE_CHECKING:
     # Referenced only as string Generic bases (Step["Composite"] etc.), which ruff's
     # F401 misses; pyright needs them in scope to resolve the forward references.
-    from minisim.spec import Bleaching, Composite, Neuropil, Vasculature  # noqa: F401
+    from minisim.spec import (  # noqa: F401
+        Bleaching,
+        Composite,
+        LocalNeuropil,
+        Neuropil,
+        Vasculature,
+    )
 
 # Guards a divide-by-peak for a degenerate (flat) smooth field; far below any
 # physically meaningful intensity.
@@ -53,6 +59,11 @@ _EPS = 1e-12
 # constant - slow background *drifts* by tens of percent rather than blinking;
 # per-component variability could become a spec field later.
 _NEUROPIL_FLUCT_LOG_STD = 0.4
+
+# Local-neuropil nodes reach this many node spacings (= basis σ) past the canvas, so
+# the basis sums to 1 within 1e-8 up to the canvas edge and the process light of a
+# cell at the edge keeps its shape.
+_LOCAL_NODE_PAD = 6.0
 
 
 class CompositeStep(Step["Composite"]):
@@ -297,6 +308,166 @@ class NeuropilStep(Step["Neuropil"]):
         scene.truth.neuropil_spatial = spatial
         scene.truth.neuropil_temporal = temporal
         scene.truth.neuropil_population = population
+
+
+# ---------------------------------------------------------------------------
+# local neuropil
+# ---------------------------------------------------------------------------
+
+
+def local_neuropil_basis(n: int, nodes: np.ndarray, spacing: float) -> np.ndarray:
+    """``(n, len(nodes))`` interpolation matrix of the local-neuropil field along one axis.
+
+    ``B[i, k] = exp(−(i − nodes[k])² / (2s²)) / √(2π)`` with ``s = spacing``, the
+    node spacing, which is also the basis σ: ``s·G_s`` sampled on a grid of spacing
+    ``s`` sums to 1 to within ~1e-8, so a field whose node values are all ``v``
+    renders flat at ``v`` (nodes placed by :func:`local_neuropil_nodes` reach
+    ``_LOCAL_NODE_PAD`` spacings past the canvas, so this holds to the edge), and one node of value ``v`` carries an integrated ``v·s²``.
+    ``i`` runs over the ``n`` pixel rows (or columns) in the nodes' coordinates.
+    """
+    d = np.arange(n, dtype=float)[:, None] - np.asarray(nodes, dtype=float)[None, :]
+    return np.exp(-0.5 * d * d / (spacing * spacing)) / math.sqrt(2.0 * math.pi)
+
+
+def add_local_neuropil(
+    target: np.ndarray, nodes: np.ndarray, node_y: np.ndarray, node_x: np.ndarray
+) -> None:
+    """Add ``(frame, gy, gx)`` node values, rendered, into ``target`` ``(frame, h, w)``.
+
+    ``target[t] += B_y · nodes[t] · B_xᵀ`` with :func:`local_neuropil_basis` on
+    ``target``'s pixel grid; ``node_y`` / ``node_x`` are in that grid's pixel
+    coordinates and evenly spaced (the spacing is the basis σ). Frame by frame in
+    float64, so the result does not depend on how a movie is chunked and no
+    second movie-sized array is allocated.
+    """
+    spacing = float(node_y[1] - node_y[0])
+    by = local_neuropil_basis(target.shape[1], node_y, spacing)
+    bx = local_neuropil_basis(target.shape[2], node_x, spacing)
+    for t in range(nodes.shape[0]):
+        target[t] += by @ nodes[t].astype(float) @ bx.T
+
+
+def render_local_neuropil(
+    nodes: np.ndarray, node_y: np.ndarray, node_x: np.ndarray, shape: tuple[int, int]
+) -> np.ndarray:
+    """``(frame, gy, gx)`` node values rendered to a ``(frame, h, w)`` float64 field.
+
+    :func:`add_local_neuropil` into zeros of ``shape``.
+    """
+    out = np.zeros((nodes.shape[0], shape[0], shape[1]))
+    add_local_neuropil(out, nodes, node_y, node_x)
+    return out
+
+
+def _lognormal_ou(
+    n_frames: int, n: int, tau_frames: float, rng: np.random.Generator
+) -> np.ndarray:
+    """``(n_frames, n)`` independent mean-1 lognormal OU envelopes (as :func:`neuropil_envelope`).
+
+    One ``standard_normal((n_frames, n))`` draw: row 0 is the stationary start, the
+    rest drive ``x[t] = a·x[t−1] + √(1−a²)·ε[t]``, ``a = exp(−1/τ)``, run as an IIR
+    filter along time.
+    """
+    eps = rng.standard_normal((n_frames, n))
+    a = math.exp(-1.0 / tau_frames) if tau_frames > 0 else 0.0
+    x = np.empty_like(eps)
+    if n_frames:
+        x[0] = eps[0]
+    if n_frames > 1:
+        x[1:], _ = lfilter(
+            [math.sqrt(1.0 - a * a)], [1.0, -a], eps[1:], axis=0, zi=a * eps[:1]
+        )
+    s = _NEUROPIL_FLUCT_LOG_STD
+    return np.exp(s * x - 0.5 * s * s)
+
+
+def local_neuropil_nodes(
+    spec, acq, cells, shape: tuple[int, int], n_frames: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The ``local_neuropil`` field as ``(nodes (frame, gy, gx), node_y, node_x)``.
+
+    The RNG-consuming generation half of :class:`LocalNeuropilStep`, shared with the
+    streaming writer so both build the identical field from the same draws (one
+    draw, the drift leg's noise). Nodes sit on a square grid of spacing
+    ``s = σ/√2`` px (``σ = spatial_sigma_um``) covering the ``shape`` canvas plus
+    ``_LOCAL_NODE_PAD·s`` on each side; :func:`render_local_neuropil` turns them into pixels.
+
+    * Drift: ``amplitude · Dₙ(t)`` with ``Dₙ`` independent mean-1 lognormal OU
+      envelopes, faded by the population-average bleaching when it ran. Rendering
+      through the basis (σ = ``s``) makes the pixel covariance ``∝ exp(−d²/(4s²))
+      = exp(−d²/(2σ²))``.
+    * Processes: cell ``i`` adds ``process_ratio · eᵢ · Cᵢ(t)·Bᵢ(t)`` of integrated
+      light, ``eᵢ = observed_gain · Σ planted`` (its collected somatic light per unit
+      of trace), spread over the nodes with sum-1 Gaussian weights of
+      ``σ_a = √(σ²/2 + σ_core,ᵢ²)`` around the footprint's centroid, so after the
+      basis the cell's process light is a Gaussian of ``√(σ² + σ_core,ᵢ²)``.
+
+    Returns float32 node values (light per pixel) and the node coordinates in
+    canvas pixels.
+    """
+    sigma_px = acq.um_to_px(spec.spatial_sigma_um)
+    s = sigma_px / math.sqrt(2.0)
+    h, w = shape
+    pad = _LOCAL_NODE_PAD * s
+    node_y = np.arange(-pad, h - 1 + pad + 0.5 * s, s)
+    node_x = np.arange(-pad, w - 1 + pad + 0.5 * s, s)
+    gy, gx = len(node_y), len(node_x)
+    drift = _lognormal_ou(n_frames, gy * gx, acq.s_to_frame(spec.temporal_tau_s), rng)
+    nodes = spec.amplitude * drift.reshape(n_frames, gy, gx)
+    bleaches = [cell.bleach for cell in cells if cell.bleach is not None]
+    if bleaches:
+        nodes *= np.mean(np.stack(bleaches), axis=0)[:, None, None]
+    if spec.process_ratio > 0.0:
+        emitted, wys, wxs = [], [], []
+        for cell in cells:
+            fp = cell.footprint_planted
+            if fp is None or fp.is_empty or cell.trace is None:
+                continue
+            patch = fp.patch.astype(float)
+            total = float(patch.sum())
+            if total <= 0.0:
+                continue
+            y0, x0 = fp.offset
+            cy = y0 + float(patch.sum(axis=1) @ np.arange(patch.shape[0])) / total
+            cx = x0 + float(patch.sum(axis=0) @ np.arange(patch.shape[1])) / total
+            gain = cell.observed_gain if cell.observed_gain is not None else 1.0
+            core = cell.observed_sigma_px if cell.observed_sigma_px is not None else 0.0
+            sa = math.sqrt(0.5 * sigma_px * sigma_px + core * core)
+            wy = np.exp(-0.5 * ((node_y - cy) / sa) ** 2)
+            wx = np.exp(-0.5 * ((node_x - cx) / sa) ** 2)
+            wys.append(wy / wy.sum())
+            wxs.append(wx / wx.sum())
+            trace = cell.trace if cell.bleach is None else cell.trace * cell.bleach
+            emitted.append(spec.process_ratio * gain * total * trace / (s * s))
+        if emitted:
+            weights = (np.stack(wys)[:, :, None] * np.stack(wxs)[:, None, :]).reshape(
+                len(emitted), gy * gx
+            )
+            nodes += (np.stack(emitted).T @ weights).reshape(n_frames, gy, gx)
+    return nodes.astype(np.float32), node_y, node_x
+
+
+class LocalNeuropilStep(Step["LocalNeuropil"]):
+    """Additive local neuropil: independent local drift plus each cell's process light.
+
+    See :class:`~minisim.spec.LocalNeuropil` for the model and
+    :func:`local_neuropil_nodes` for how the field is built. Adds the rendered
+    field to the movie and records the node values and coordinates to ground truth.
+    """
+
+    name = "local_neuropil"
+    domain = "tissue"
+    consumes_rng = True  # the drift leg's OU noise in local_neuropil_nodes
+
+    def __call__(self, scene: Scene) -> None:
+        n_frames, h, w = scene.movie.values.shape
+        nodes, node_y, node_x = local_neuropil_nodes(
+            self.spec, self.acq, scene.cells, (h, w), n_frames, self.rng
+        )
+        add_local_neuropil(scene.movie.values, nodes, node_y, node_x)
+        scene.truth.local_neuropil_nodes = nodes
+        scene.truth.local_neuropil_node_y = node_y
+        scene.truth.local_neuropil_node_x = node_x
 
 
 # ---------------------------------------------------------------------------

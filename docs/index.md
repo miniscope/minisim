@@ -91,7 +91,7 @@ writes recordings from the shell (see the {doc}`CLI reference <reference/cli>`).
   {doc}`quickstart`.
 - Want to run something specific? The {doc}`how-to guides <howto/index>` cover
   benchmarking, parameter sweeps, video export, writing a Miniscope-DAQ folder, and
-  the opt-in realism (brain motion, scatter halo, sensor defects).
+  the opt-in realism (brain motion, scatter halo, local neuropil, sensor defects).
 - Looking for a class or function? The {doc}`API reference <reference/index>`
   is generated from the package.
 

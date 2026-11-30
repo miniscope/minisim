@@ -45,6 +45,8 @@ from minisim.steps.sensor import (
     radial_falloff,
 )
 from minisim.steps.tissue import (
+    add_local_neuropil,
+    local_neuropil_nodes,
     neuropil_components,
     vasculature_focal,
     vasculature_mask_field,
@@ -172,6 +174,7 @@ def _iter_count_frames(
 
     neuropil = None  # (amplitude, spatial (k,Hc,Wc), temporal (k,frame))
     neuropil_population = None  # (frame,) driver, ground truth only
+    local_np = None  # (nodes (frame, gy, gx), node_y, node_x) canvas px, or None
     shifts = None  # (frame, 2) px, or None when there is no motion
     nonrigid = None  # (frame, gy, gx, 2) px control-node field, or None
     leak = None  # additive FOV field, or None
@@ -203,6 +206,11 @@ def _iter_count_frames(
                 )
             neuropil = (step_spec.amplitude, spatial, temporal)
             neuropil_population = population
+        elif step_spec.kind == "local_neuropil":
+            with measure(perf, "local_neuropil_setup"):
+                local_np = local_neuropil_nodes(
+                    step_spec, acq, scene.cells, canvas_shape, n_frames, rng
+                )
         elif step_spec.kind == "vasculature":
             # Mirror VasculatureStep's guard exactly: when off it draws no RNG, so
             # the stream must not draw either. When on, build the same mask from the
@@ -265,6 +273,7 @@ def _iter_count_frames(
             vasc_mask,
             context.sensor_defects,
             nonrigid,
+            local_np,
         )
     # The sensor exposure scale, applied per frame at digitization exactly as
     # SensorStep does; None when there is no sensor step (the movie stays continuous).
@@ -284,6 +293,10 @@ def _iter_count_frames(
                     * np.tensordot(temporal[:, t0:t1], spatial, axes=([0], [0]))
                     / spatial.shape[0]
                 )
+        if local_np is not None:
+            with measure(perf, "local_neuropil"):
+                nodes, node_y, node_x = local_np
+                add_local_neuropil(canvas, nodes[t0:t1], node_y, node_x)
         if vasc_mask is not None:
             # Multiplicative vessel shadow, in the brain frame before the motion crop
             # (broadcasts the static (Hc,Wc) mask over the chunk's frames) - exactly
@@ -330,6 +343,7 @@ def _streamed_ground_truth(
     vasc_mask,
     sensor_defects,
     nonrigid=None,
+    local_np=None,
 ):
     """Assemble the ``GroundTruth`` for a streamed run, as ``simulate`` would.
 
@@ -356,6 +370,12 @@ def _streamed_ground_truth(
         truth.neuropil_spatial = spatial
         truth.neuropil_temporal = temporal
         truth.neuropil_population = neuropil_population
+    if local_np is not None:
+        (
+            truth.local_neuropil_nodes,
+            truth.local_neuropil_node_y,
+            truth.local_neuropil_node_x,
+        ) = local_np
     for step_spec in spec.steps:
         if step_spec.kind in ("illumination_profile", "vignette"):
             center = falloff_center_px(fov, acq, step_spec.center_offset_um)
